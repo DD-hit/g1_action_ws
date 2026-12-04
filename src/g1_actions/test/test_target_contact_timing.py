@@ -43,26 +43,125 @@ class TargetPreparationTests(unittest.TestCase):
         node.lock_snapshot.assert_not_called()
 
 class ContactBudgetTests(unittest.TestCase):
-    def test_waiting_and_dwell_share_the_same_one_second_budget(self):
-        node=SimpleNamespace(cfg={'motion':{'contact_timeout_s':1.}},press_contact_started_at=10.)
-        for now,expected in ((10.,1.),(10.7,.3),(11.,0.),(12.,0.)):
+    def test_hard_contact_budget_still_bounds_the_whole_contact_phase(self):
+        node=SimpleNamespace(cfg={'motion':{'contact_timeout_s':3.5}})
+        node.press_contact_started_at=10.
+        for now,expected in ((10.,3.5),(12.7,.8),(13.5,0.),(14.,0.)):
             with self.subTest(now=now),patch('g1_actions.actions.elevator.task_node.time.monotonic',return_value=now):
                 self.assertAlmostEqual(PressTask.contact_remaining(node),expected)
-    def test_budget_does_not_start_before_contact_region_is_entered(self):
-        node=SimpleNamespace(cfg={'motion':{'contact_timeout_s':1.}},press_contact_started_at=None)
+
+    def test_travel_budget_is_independent_from_the_dwell(self):
+        node=SimpleNamespace(cfg={'motion':{
+            'contact_timeout_s':3.5,'contact_travel_timeout_s':2.}})
+        node.press_contact_started_at=10.
+        for now,travel,hard in ((10.,2.,3.5),(11.7,.3,1.8),(12.,0.,1.5)):
+            with self.subTest(now=now),patch('g1_actions.actions.elevator.task_node.time.monotonic',return_value=now):
+                self.assertAlmostEqual(PressTask.contact_travel_remaining(node),travel)
+                self.assertAlmostEqual(PressTask.contact_remaining(node),hard)
+
+    def test_budgets_do_not_start_before_contact_region_is_entered(self):
+        node=SimpleNamespace(cfg={'motion':{
+            'contact_timeout_s':3.5,'contact_travel_timeout_s':2.}})
+        node.press_contact_started_at=None
         with patch('g1_actions.actions.elevator.task_node.time.monotonic',return_value=100.):
-            self.assertEqual(PressTask.contact_remaining(node),1.)
+            self.assertEqual(PressTask.contact_travel_remaining(node),2.)
+            self.assertEqual(PressTask.contact_remaining(node),3.5)
+
     def test_invalid_budget_is_rejected(self):
         for value in (0.,-1.,float('nan'),float('inf')):
             with self.subTest(value=value),self.assertRaises(RuntimeError):
-                PressTask.contact_remaining(SimpleNamespace(cfg={'motion':{'contact_timeout_s':value}}))
+                PressTask.contact_travel_remaining(SimpleNamespace(cfg={'motion':{
+                    'contact_timeout_s':3.5,'contact_travel_timeout_s':value}}))
+
+
+class ContactEndpointToleranceTests(unittest.TestCase):
+    def test_endpoint_accepts_measured_far_reach_tangent_sag_above_runtime_corridor(self):
+        node=SimpleNamespace(
+            cfg={'motion':{
+                'contact_position_tolerance_m':.005,
+                'contact_endpoint_tangent_tolerance_m':.030,
+                'button_aperture_half_width_m':.020,
+                'contact_corridor_slack_m':.005,
+                'position_tolerance_m':.010,
+            },'tools':{'right':{}}},
+            arm='right',
+            locked_target={'normal':[1.,0.,0.]},
+            robot=SimpleNamespace(wrist_tip=lambda tool:[0.,0.,0.]),
+            current_pose=lambda:{'xyz':[.1,.0262096,.0],'rpy':[0.,0.,0.]})
+        target={'xyz':[.1,0.,0.],'rpy':[0.,0.,0.]}
+        self.assertTrue(PressTask.close_to(node,target,contact=True))
+        node.current_pose=lambda:{'xyz':[.1,.0301,.0],'rpy':[0.,0.,0.]}
+        self.assertFalse(PressTask.close_to(node,target,contact=True))
+
+    def test_endpoint_tolerance_keeps_normal_and_orientation_limits(self):
+        node=SimpleNamespace(
+            cfg={'motion':{
+                'contact_position_tolerance_m':.005,
+                'contact_endpoint_tangent_tolerance_m':.030,
+                'position_tolerance_m':.010,
+            },'tools':{'right':{}}},
+            arm='right',
+            locked_target={'normal':[1.,0.,0.]},
+            robot=SimpleNamespace(wrist_tip=lambda tool:[0.,0.,0.]),
+            current_pose=lambda:{'xyz':[.106,.020,.0],'rpy':[0.,0.,0.]})
+        target={'xyz':[.1,0.,0.],'rpy':[0.,0.,0.]}
+        self.assertFalse(PressTask.close_to(node,target,contact=True))
+
 class ContactLimitTransitionTests(unittest.TestCase):
-    def test_one_second_limit_cancels_forward_motion_and_returns_for_withdrawal(self):
+    def moving_press_fixture(self):
         from builtin_interfaces.msg import Time
         from brsd_msgs.msg import DualArmStatus
         now=[0.];stamp=Time(sec=1,nanosec=2)
         node=SimpleNamespace(cfg={'base_frame':'torso_link','tools':{'right':{}},
-            'motion':{'speed':.35,'acceleration':.3,'hover_m':.012,'contact_timeout_s':1.,'command_timeout_s':5.}},
+            'motion':{'speed':.72,'acceleration':.54,'hover_m':.012,
+                      'contact_travel_timeout_s':3.,'contact_timeout_s':4.5,
+                      'contact_endpoint_stable_s':.2,'command_timeout_s':5.}},
+            arm='right',status_sequence=0,press_contact_started_at=None,motion_feedback={},
+            locked_target={'point':[0.,0.,0.],'normal':[1.,0.,0.]},event=Mock(),health=Mock(),
+            robot=SimpleNamespace(wrist_tip=lambda tool:[0.,0.,0.]),
+            current_pose=lambda:{'xyz':[0.,0.,0.],'rpy':[0.,0.,0.]},
+            close_to=Mock(return_value=True),destroy_publisher=Mock(),
+            count_publishers=lambda topic:1)
+        node.status=SimpleNamespace(current_state=DualArmStatus.IDLE)
+        def publish(msg):
+            node.status.current_state=DualArmStatus.MOVING
+            node.motion_feedback[('MoveL',2,1,2)]={'phase':'accepted'}
+        node.create_publisher=lambda *a:SimpleNamespace(
+            publish=publish,get_subscription_count=lambda:1)
+        node.get_clock=lambda:SimpleNamespace(
+            now=lambda:SimpleNamespace(to_msg=lambda:stamp))
+        node.wait=lambda predicate,*a: self.assertTrue(predicate())
+        node.contact_remaining=lambda:PressTask.contact_remaining(node)
+        node.contact_travel_remaining=lambda:PressTask.contact_travel_remaining(node)
+        node.measure_press_completion=lambda target:PressTask.measure_press_completion(
+            node,target)
+        def cancel():node.status.current_state=DualArmStatus.IDLE
+        node.cancel_motion=Mock(side_effect=cancel)
+        def spin(*a,**k):now[0]+=.1;node.status_sequence+=1
+        return node,now,spin
+
+    def test_stable_measured_endpoint_ends_force_stalled_press_before_timeout(self):
+        node,now,spin=self.moving_press_fixture()
+        with patch('g1_actions.actions.elevator.task_node.time.monotonic',
+                   side_effect=lambda:now[0]),patch.object(
+                       node,'spin_once',side_effect=spin,create=True),patch(
+                           'g1_actions.actions.elevator.task_node.rclpy.ok',
+                           return_value=True):
+            reached=PressTask.move(
+                node,{'xyz':[.1,0.,0.],'rpy':[0.,0.,0.]},True,'PRESS')
+        self.assertTrue(reached)
+        node.cancel_motion.assert_called_once()
+        self.assertTrue(node.press_completion['endpoint_reached'])
+        self.assertLess(now[0]-node.press_contact_started_at,3.)
+
+    def test_travel_limit_cancels_forward_motion_and_returns_for_withdrawal(self):
+        from builtin_interfaces.msg import Time
+        from brsd_msgs.msg import DualArmStatus
+        now=[0.];stamp=Time(sec=1,nanosec=2)
+        node=SimpleNamespace(cfg={'base_frame':'torso_link','tools':{'right':{}},
+            'motion':{'speed':.35,'acceleration':.3,'hover_m':.012,
+                      'contact_travel_timeout_s':1.,'contact_timeout_s':3.5,
+                      'command_timeout_s':5.}},
             arm='right',status_sequence=0,press_contact_started_at=None,motion_feedback={},
             locked_target={'point':[0.,0.,0.],'normal':[1.,0.,0.]},event=Mock(),health=Mock(),
             robot=SimpleNamespace(wrist_tip=lambda tool:[0.,0.,0.]),
@@ -76,6 +175,7 @@ class ContactLimitTransitionTests(unittest.TestCase):
         node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(to_msg=lambda:stamp))
         node.wait=lambda predicate,*a: self.assertTrue(predicate())
         node.contact_remaining=lambda:PressTask.contact_remaining(node)
+        node.contact_travel_remaining=lambda:PressTask.contact_travel_remaining(node)
         def cancel():node.status.current_state=DualArmStatus.IDLE
         node.cancel_motion=Mock(side_effect=cancel)
         def spin(*a,**k):now[0]+=.25;node.status_sequence+=1
@@ -83,6 +183,7 @@ class ContactLimitTransitionTests(unittest.TestCase):
             reached=PressTask.move(node,{'xyz':[.1,0.,0.],'rpy':[0.,0.,0.]},True,'PRESS')
         self.assertFalse(reached);node.cancel_motion.assert_called_once()
         self.assertEqual(node.press_completion['termination'],'contact_time_limit')
+        self.assertEqual(node.press_completion['termination_detail'],'contact_travel_time_limit')
         self.assertFalse(node.press_completion['endpoint_reached'])
         self.assertAlmostEqual(now[0]-node.press_contact_started_at,1.)
 
@@ -113,5 +214,41 @@ class HoverReturnTests(unittest.TestCase):
         self.assertEqual(node.move.call_count,2)
         self.assertEqual(node.move.call_args_list[0].args,(approach,False,'HOVER_APPROACH'))
         self.assertEqual(node.move.call_args_list[1].args,(initial,False,'HOVER_RETURN'))
+
+class TangentCorrectionTests(unittest.TestCase):
+    def fixture(self,error):
+        import numpy as np
+        node=SimpleNamespace(cfg={
+            'motion':{
+                'approach_tangent_correction_limit_m':.015,
+                'contact_timeout_s':3.5,
+            },
+            'tools':{'right':{}},
+        },arm='right')
+        node.robot=SimpleNamespace(wrist_tip=lambda tool:[.05,0.,0.])
+        node.current_pose=lambda:{'xyz':error,'rpy':[0.,0.,0.]}
+        node.event=Mock()
+        poses={
+            'approach':{'xyz':[.1,0.,0.],'rpy':[0.,0.,0.]},
+            'press':{'xyz':[.2,0.,0.],'rpy':[0.,0.,0.],'tcp_xyz':[.25,0.,0.]},
+        }
+        return node,np,poses
+
+    def test_measured_tangent_sag_moves_only_the_final_press_target(self):
+        node,np,poses=self.fixture([0.,-.008,.004])
+        PressTask.correct_press_target(
+            node,poses,{'normal':[-1.,0.,0.]})
+        np.testing.assert_allclose(poses['press']['xyz'],[.2,.008,-.004])
+        np.testing.assert_allclose(poses['press']['tcp_xyz'],[.25,.008,-.004])
+        np.testing.assert_allclose(poses['approach']['xyz'],[.1,0.,0.])
+
+    def test_correction_is_clamped_and_normal_error_is_ignored(self):
+        node,np,poses=self.fixture([.003,-.020,-.020])
+        PressTask.correct_press_target(
+            node,poses,{'normal':[-1.,0.,0.]})
+        applied=np.asarray(poses['press']['xyz'])-np.array([.2,0.,0.])
+        self.assertAlmostEqual(np.linalg.norm(applied),.015)
+        self.assertAlmostEqual(applied[0],0.)
+        self.assertTrue(node.event.call_args.kwargs['clamped'])
 
 if __name__=='__main__':unittest.main()

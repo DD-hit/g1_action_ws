@@ -61,20 +61,22 @@ motion:
   # After verified linear withdrawal, hand control back without business RETURN.
   return_to_start_after_withdraw: false
   target_y_offset_m: 0.0  # Magnitude in metres; left arm +Y, right arm -Y; 0 disables.
-  target_z_offset_m: 0.04  # Fingertip height compensation along torso_link +Z (metres).
+  target_z_offset_m: 0.035  # Fingertip height compensation along torso_link +Z (metres).
   # Capture one stable RGB-D target per task, then pause YOLO inference.
   pause_inference_on_lock: true
   require_business_driver: true
   driver_install_prefix: /workspace/install/brsd_upbody_control
   panel_planning_clearance_m: 0.05  # 10 mm reserve over runtime 40 mm guard.
   button_aperture_half_width_m: 0.020  # Only this button region permits contact.
+  contact_corridor_slack_m: 0.005  # Measured G1 tangent bias allowance at the driver's 25 mm safety limit.
+  approach_tangent_correction_limit_m: 0.015  # Correct measured far-reach sag before the final normal press.
   approach_m: 0.06
   hover_m: 0.012
   press_depth_by_direction_m: {up: 0.024, down: 0.024}
   max_press_depth_m: 0.035  # Full mesh/aperture checks remain active.
   # Driver scaling factors (0, 1], not m/s or rad/s.
   stage_profiles:
-    APPROACH: {speed: 0.45, acceleration: 0.35}
+    APPROACH: {speed: 0.45, acceleration: 0.30}
     PRESS: {speed: 0.72, acceleration: 0.54}
     # Cached retraction independently scales PRESS timing; these profiles apply only to planned moves.
     WITHDRAW: {speed: 0.35, acceleration: 0.30}
@@ -92,12 +94,15 @@ motion:
   # Separate scaling factors for the non-contact hover trial.
   hover_speed: 0.25
   hover_acceleration: 0.15
-  dwell_s: 1.0  # Capped by the shared contact time budget.
+  dwell_s: 1.0  # Minimum requested hold after the measured press endpoint is reached.
   max_target_age_s: 0.8
   command_timeout_s: 120.0  # Includes planning/preflight and low-speed free-space travel.
-  contact_timeout_s: 1.0  # Includes endpoint waiting and dwell after entering hover_m.
+  contact_travel_timeout_s: 3.0  # From entering hover_m until the press endpoint is reached.
+  contact_timeout_s: 4.5  # Hard cap from entering hover_m through endpoint travel and dwell.
+  contact_endpoint_stable_s: 0.20  # Accept a measured contact endpoint before a force-stalled tracker reports idle.
   contact_position_tolerance_m: 0.005  # Measured normal endpoint tolerance; max penetration remains separate.
-  position_tolerance_m: 0.008
+  contact_endpoint_tangent_tolerance_m: 0.030  # Endpoint-only allowance; the driver contact corridor remains 25 mm.
+  position_tolerance_m: 0.010
   orientation_tolerance_rad: 0.15
   # Target snapshot stays fixed in torso_link; later body motion is not compensated.
   max_joint_speed: 0.08

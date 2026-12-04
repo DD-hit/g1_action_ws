@@ -174,6 +174,47 @@ class PressTask(Node):
             self.robot.wrist_tip(self.cfg['tools'][self.arm]), self.cfg['motion'],
             palm_normal=self.cfg['tools'][self.arm].get('palm_normal_xyz'))
 
+    def correct_press_target(self, poses, target):
+        """Apply measured free-space sag to the final tangent target."""
+        motion=self.cfg['motion']
+        limit=float(motion.get('approach_tangent_correction_limit_m',0.))
+        if not np.isfinite(limit) or not 0 <= limit <= .020:
+            raise RuntimeError(
+                'Approach tangent correction must be within 0 to 20 mm')
+        if limit<=0.:
+            return
+        normal=np.asarray(target['normal'],float)
+        if np.linalg.norm(normal)<.1:
+            raise RuntimeError('Invalid target normal for tangent correction')
+        normal/=np.linalg.norm(normal)
+        actual=self.current_pose()
+        actual_tip=(np.asarray(actual['xyz'])+
+                    Rotation.from_euler('XYZ',actual['rpy']).apply(
+                        self.robot.wrist_tip(self.cfg['tools'][self.arm])))
+        approach=poses['approach']
+        wanted_tip=(np.asarray(approach['xyz'])+
+                    Rotation.from_euler('XYZ',approach['rpy']).apply(
+                        self.robot.wrist_tip(self.cfg['tools'][self.arm])))
+        delta=actual_tip-wanted_tip
+        tangent=delta-normal*float(delta@normal)
+        magnitude=float(np.linalg.norm(tangent))
+        if not np.isfinite(magnitude):
+            raise RuntimeError('Invalid measured tangent correction')
+        applied=-tangent
+        if magnitude>limit:
+            applied*=limit/magnitude
+        poses['press']['xyz']=(
+            np.asarray(poses['press']['xyz'])+applied).tolist()
+        if 'tcp_xyz' in poses['press']:
+            poses['press']['tcp_xyz']=(
+                np.asarray(poses['press']['tcp_xyz'])+applied).tolist()
+        self.event('TANGENT_CORRECTION',
+                   measured_tangent_error_m=tangent.tolist(),
+                   applied_tangent_correction_m=applied.tolist(),
+                   measured_tangent_norm_m=magnitude,
+                   correction_limit_m=limit,
+                   clamped=bool(magnitude>limit))
+
     def health(self, moving=False):
         now = time.monotonic()
         if self.status is None or self.waist is None or now-self.status_arrival > .6 or now-self.waist_arrival > .6:
@@ -209,15 +250,23 @@ class PressTask(Node):
             actual_tip = np.asarray(actual['xyz'])+Rotation.from_euler('XYZ',actual['rpy']).apply(tip)
             wanted_tip = np.asarray(target['xyz'])+Rotation.from_euler('XYZ',target['rpy']).apply(tip)
             if contact:
+                from .panel_motion import contact_half_width
                 normal=np.asarray(self.locked_target['normal'],float)
                 normal/=np.linalg.norm(normal)
                 delta=actual_tip-wanted_tip
                 normal_error=float(delta@normal)
                 tangent_error=np.linalg.norm(delta-normal*normal_error)
                 contact_tolerance=float(self.cfg['motion'].get('contact_position_tolerance_m',.005))
+                endpoint_tangent_tolerance=float(self.cfg['motion'].get(
+                    'contact_endpoint_tangent_tolerance_m',
+                    contact_half_width(self.cfg['motion'])))
                 if not 0 < contact_tolerance <= .005:
                     raise RuntimeError('Contact position tolerance must be within (0, 5 mm]')
-                return abs(normal_error)<contact_tolerance and tangent_error<float(self.cfg['motion'].get('button_aperture_half_width_m',.020)) and error.magnitude()<.08
+                if not .020 <= endpoint_tangent_tolerance <= .030:
+                    raise RuntimeError('Contact endpoint tangent tolerance must be within [20, 30] mm')
+                return (abs(normal_error)<contact_tolerance and
+                        tangent_error<endpoint_tangent_tolerance and
+                        error.magnitude()<.08)
             return distance<tolerance and np.linalg.norm(actual_tip-wanted_tip)<.015 and error.magnitude()<.06
         return distance < tolerance and error.magnitude() < self.cfg['motion']['orientation_tolerance_rad']
 
@@ -290,6 +339,7 @@ class PressTask(Node):
             accepted=False
             observed_motion = False
             motion_started = None
+            contact_pose_since = None
             command_sent = time.monotonic()
             planning_deadline=command_sent+float(self.cfg['motion'].get('planning_timeout_s',8.))
             deadline = command_sent+self.cfg['motion']['command_timeout_s']
@@ -322,11 +372,47 @@ class PressTask(Node):
                     gap=float((tip-np.asarray(self.locked_target['point']))@normal)
                     if gap<=self.cfg['motion']['hover_m'] and self.press_contact_started_at is None:
                         self.press_contact_started_at=time.monotonic()
+                        travel_limit=self.cfg['motion'].get(
+                            'contact_travel_timeout_s',
+                            self.cfg['motion']['contact_timeout_s'])
                         self.event('CONTACT_STARTED',tip_panel_gap_m=gap,
-                                   contact_limit_s=self.cfg['motion']['contact_timeout_s'])
-                    if self.press_contact_started_at is not None and self.contact_remaining()<=0.:
+                                   contact_travel_limit_s=travel_limit,
+                                   contact_hard_limit_s=self.cfg['motion']['contact_timeout_s'])
+                    now=time.monotonic()
+                    contact_ready=self.close_to(target,contact=True)
+                    contact_pose_since = (now if contact_ready and contact_pose_since is None
+                                          else contact_pose_since if contact_ready else None)
+                    stable_s=float(self.cfg['motion'].get('contact_endpoint_stable_s',.20))
+                    if not np.isfinite(stable_s) or not .10<=stable_s<=.50:
+                        raise RuntimeError('Contact endpoint stability window must be within [0.10, 0.50] s')
+                    if (observed_motion and contact_pose_since is not None and
+                            now-contact_pose_since>=stable_s):
+                        self.event('CONTACT_ENDPOINT_STABLE',
+                                   stable_s=now-contact_pose_since,
+                                   required_s=stable_s)
+                        self.cancel_motion()
+                        self.wait(lambda:self.status is not None and
+                                  self.status.current_state==DualArmStatus.IDLE,
+                                  3.,'stable contact endpoint cancel acknowledgement')
+                        if not self.close_to(target,contact=True):
+                            raise RuntimeError('Contact endpoint moved outside tolerance after stop')
+                        self.press_completion=self.measure_press_completion(target)
+                        self.event('MOTION_REACHED',motion_stage=stage,
+                                   wrist_target=target,stopped_after_stable_endpoint=True,
+                                   press_completion=self.press_completion)
+                        return True
+                    travel_remaining=self.contact_travel_remaining()
+                    hard_remaining=self.contact_remaining()
+                    if self.press_contact_started_at is not None and min(travel_remaining,hard_remaining)<=0.:
+                        termination=('contact_travel_time_limit'
+                                     if travel_remaining<=hard_remaining
+                                     else 'contact_hard_time_limit')
                         self.press_completion={'endpoint_reached':False,'termination':'contact_time_limit',
-                                               'measured_tip_gap_m':gap,'button_activation_verified':False}
+                                               'termination_detail':termination,
+                                               'measured_tip_gap_m':gap,
+                                               'travel_remaining_s':travel_remaining,
+                                               'hard_remaining_s':hard_remaining,
+                                               'button_activation_verified':False}
                         self.event('CONTACT_TIME_LIMIT',press_completion=self.press_completion)
                         self.cancel_motion()
                         self.wait(lambda:self.status is not None and self.status.current_state==DualArmStatus.IDLE,
@@ -336,17 +422,7 @@ class PressTask(Node):
                     # Feedback must be newer than this publication; a no-op is valid.
                     if observed_motion or time.monotonic()-command_sent>.5:
                         if stage=='PRESS':
-                            actual=self.current_pose()
-                            tip=self.robot.wrist_tip(self.cfg['tools'][self.arm])
-                            actual_tip=np.asarray(actual['xyz'])+Rotation.from_euler('XYZ',actual['rpy']).apply(tip)
-                            wanted_tip=np.asarray(target['xyz'])+Rotation.from_euler('XYZ',target['rpy']).apply(tip)
-                            normal=np.asarray(self.locked_target['normal'],float);normal/=np.linalg.norm(normal)
-                            self.press_completion={
-                                'endpoint_reached':True,
-                                'normal_error_m':float((actual_tip-wanted_tip)@normal),
-                                'measured_tip_gap_m':float((actual_tip-np.asarray(self.locked_target['point']))@normal),
-                                'normal_tolerance_m':float(self.cfg['motion'].get('contact_position_tolerance_m',.005)),
-                                'button_activation_verified':False}
+                            self.press_completion=self.measure_press_completion(target)
                         self.event('MOTION_REACHED',motion_stage=stage,wrist_target=target,
                                    **({'press_completion':self.press_completion} if stage=='PRESS' else {}))
                         return True
@@ -354,6 +430,24 @@ class PressTask(Node):
             raise RuntimeError('Motion did not reach the measured endpoint: '+stage)
         finally:
             self.destroy_publisher(pub)
+
+    def measure_press_completion(self, target):
+        actual=self.current_pose()
+        tip=self.robot.wrist_tip(self.cfg['tools'][self.arm])
+        actual_tip=(np.asarray(actual['xyz'])+
+                    Rotation.from_euler('XYZ',actual['rpy']).apply(tip))
+        wanted_tip=(np.asarray(target['xyz'])+
+                    Rotation.from_euler('XYZ',target['rpy']).apply(tip))
+        normal=np.asarray(self.locked_target['normal'],float)
+        normal/=np.linalg.norm(normal)
+        return {
+            'endpoint_reached':True,
+            'normal_error_m':float((actual_tip-wanted_tip)@normal),
+            'measured_tip_gap_m':float(
+                (actual_tip-np.asarray(self.locked_target['point']))@normal),
+            'normal_tolerance_m':float(
+                self.cfg['motion'].get('contact_position_tolerance_m',.005)),
+            'button_activation_verified':False}
 
     def move_joints(self, target, stage):
         """Return to a measured joint pose without re-solving a singular wrist IK."""
@@ -558,6 +652,14 @@ class PressTask(Node):
         started=getattr(self,'press_contact_started_at',None)
         return limit if started is None else max(0.,limit-(time.monotonic()-started))
 
+    def contact_travel_remaining(self):
+        limit=float(self.cfg['motion'].get(
+            'contact_travel_timeout_s',self.cfg['motion']['contact_timeout_s']))
+        if not np.isfinite(limit) or limit<=0:
+            raise RuntimeError('Contact travel time limit must be positive and finite')
+        started=getattr(self,'press_contact_started_at',None)
+        return limit if started is None else max(0.,limit-(time.monotonic()-started))
+
     def run(self, execute=False, wait_s=15, hover_only=False):
         if hover_only and not execute:
             raise RuntimeError('Hover-only is physical motion and requires --execute')
@@ -621,6 +723,7 @@ class PressTask(Node):
             return
         # Exactly two forward motions: safe free-space approach, then normal LIN.
         self.move(poses['approach'],False,'APPROACH')
+        self.correct_press_target(poses,target)
         self.configure_panel(target, 'contact')
         # From here through measured withdrawal, release could let the factory
         # controller swing the hand home across the button panel.

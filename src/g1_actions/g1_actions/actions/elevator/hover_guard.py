@@ -2,7 +2,7 @@
 import json
 import numpy as np
 from .config import resource
-from .panel_motion import hand_corners, compensated_point
+from .panel_motion import hand_corners, compensated_point, contact_half_width
 
 
 def binary_stl_triangles(path):
@@ -98,7 +98,7 @@ class HoverGuard:
             else:
                 lateral=tip-self.centre;lateral-=self.normal*(lateral@self.normal)
                 gap=float((tip-self.point)@self.normal)
-                corridor=float(motion.get('button_aperture_half_width_m',.020))+.002+.25*max(0.,gap-.012)
+                corridor=contact_half_width(motion)+.25*max(0.,gap-.012)
                 if np.linalg.norm(lateral)>corridor or np.linalg.norm(hand[:3,0]+self.normal)>.08:
                     raise RuntimeError(f'Contact normal-line/orientation error: lateral={np.linalg.norm(lateral)*1000:.3f} mm, orientation={np.linalg.norm(hand[:3,0]+self.normal):.5f}, tip_clearance={gap*1000:.3f} mm')
         self.minimum_seen=min(self.minimum_seen,clearance)

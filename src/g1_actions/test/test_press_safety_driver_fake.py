@@ -35,7 +35,10 @@ escape_offset=float(os.environ.get('ELE_TEST_ESCAPE_OFFSET_M','0'))
 waist_regression=os.environ.get('ELE_TEST_WAIST_REGRESSION')=='1'
 reject_press=os.environ.get('ELE_TEST_REJECT_PRESS')=='1'
 inject_contact_timeout=os.environ.get('ELE_TEST_INJECT_CONTACT_TIMEOUT')=='1'
-if inject_contact_timeout and not escape_offset:cfg['motion']['contact_timeout_s']=.001
+if inject_contact_timeout and not escape_offset:
+    cfg['motion']['contact_travel_timeout_s']=.001
+    cfg['motion']['contact_timeout_s']=.1
+    cfg['motion']['dwell_s']=.001
 assert selected_arm in ('left','right')
 suffix=('_left' if selected_arm=='left' else '_right')+('_recovery' if inject_contact_timeout else '')+('_extended' if production_depth else '')+('_rejected' if reject_press else '')+('_waist' if waist_regression else '')+('_offset' if escape_offset else '')
 report={'fixture_press_depth_m':cfg['motion']['press_depth_m'],'production_depth_m':.013,'production_speed':cfg['motion']['speed'],'production_acceleration':cfg['motion']['acceleration'],

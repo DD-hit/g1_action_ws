@@ -15,6 +15,18 @@ def lateral_offset(motion, arm):
     return magnitude if arm=='left' else -magnitude
 
 
+def contact_half_width(motion):
+    """Return the guarded tangent radius around the target button centre."""
+    half_width=float(motion.get('button_aperture_half_width_m',.020))
+    slack=float(motion.get('contact_corridor_slack_m',.002))
+    total=half_width+slack
+    if (not np.isfinite(half_width) or not np.isfinite(slack) or
+            not .003 <= half_width <= .025 or not 0 <= slack <= .005 or
+            not .003 <= total <= .025):
+        raise ValueError('Invalid contact corridor width')
+    return total
+
+
 def compensated_point(target, motion, arm):
     """Apply lateral/height compensation tangentially, preserving the observed panel plane."""
     point=np.asarray(target['point'],float).copy()
@@ -40,7 +52,7 @@ def panel_snapshot(cfg, arm, target, phase):
     motion = cfg['motion']
     margin = float(motion.get('panel_planning_clearance_m', .05))
     penetration = float(motion['max_press_depth_m'])
-    aperture = float(motion.get('button_aperture_half_width_m', .020))
+    aperture = contact_half_width(motion)
     if not .045 <= margin <= .15 or not 0 <= penetration <= .035 or not .003 <= aperture <= .025:
         raise ValueError('Invalid panel safety limits')
     if not 0 <= motion['press_depth_m'] <= penetration-.001:

@@ -147,6 +147,7 @@ class MockIntegration(unittest.TestCase):
         for tool in config['tools'].values():tool['verified']=verified
         config['motion']['require_business_driver']=False
         config['motion']['dwell_s']=.05
+        config['motion']['contact_travel_timeout_s']=.55
         config['motion']['contact_timeout_s']=.6
         self.mock.camera_id='previous_config' if old_calibration else camera_signature(config)
         path=Path(self.directory.name)/'test.yaml';path.write_text(yaml.safe_dump(config))

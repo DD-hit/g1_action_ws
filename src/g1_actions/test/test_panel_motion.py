@@ -18,7 +18,7 @@ class PanelGeometryTests(unittest.TestCase):
     def test_snapshot_atomic_layout_and_phase(self):
         values=panel_snapshot(self.cfg,'left',self.target,'transit')
         self.assertEqual(len(values),24)
-        self.assertEqual(values[6:11],[0.,1.,.05,.035,.020])
+        self.assertEqual(values[6:11],[0.,1.,.05,.035,.025])
         contact=panel_snapshot(self.cfg,'right',self.target,'contact')
         self.assertEqual(contact[6:8],[1.,2.])
         escape=panel_snapshot(self.cfg,'right',self.target,'withdraw')
@@ -109,6 +109,16 @@ class ContactModelTests(unittest.TestCase):
 
 
 class RuntimeGuardTests(unittest.TestCase):
+    def test_contact_corridor_includes_measured_g1_slack(self):
+        from g1_actions.actions.elevator.panel_motion import contact_half_width
+        cfg=for_direction(load(ROOT/'config/elevator.yaml'),'up')
+        self.assertAlmostEqual(contact_half_width(cfg['motion']),.025)
+        self.assertGreater(contact_half_width(cfg['motion']),.022439)
+        for slack in (-.001,float('nan'),float('inf'),.006):
+            motion=dict(cfg['motion'],contact_corridor_slack_m=slack)
+            with self.subTest(slack=slack),self.assertRaises(ValueError):
+                contact_half_width(motion)
+
     def test_lateral_offset_does_not_stop_withdrawal_before_release_clearance(self):
         guard,hand,link=self.withdrawal(.0199,.011)
         guard.task.cfg['motion']['withdraw_release_clearance_m']=.020
@@ -189,6 +199,22 @@ class ArrivalToleranceTests(unittest.TestCase):
         task.current_pose=lambda:{'xyz':[.204,-.2,.1],'rpy':[0.,0.,0.]}
         self.assertTrue(PressTask.close_to(task,target,contact=True))
         task.current_pose=lambda:{'xyz':[.206,-.2,.1],'rpy':[0.,0.,0.]}
+        self.assertFalse(PressTask.close_to(task,target,contact=True))
+
+    def test_measured_g1_tangent_bias_has_bounded_endpoint_slack(self):
+        from types import SimpleNamespace
+        from g1_actions.actions.elevator.task_node import PressTask
+        from g1_actions.actions.elevator.robot_model import Robot
+        from g1_actions.actions.elevator.config import resource
+        cfg=for_direction(load(ROOT/'config/elevator.yaml'),'up')
+        task=SimpleNamespace(cfg=cfg,arm='right',robot=Robot(resource(cfg,cfg['model_file'])),
+            locked_target={'normal':[-1.,0.,0.]})
+        target={'xyz':[.2,-.2,.1],'rpy':[0.,0.,0.]}
+        task.current_pose=lambda:{'xyz':[.2,-.2+.024,.1],'rpy':[0.,0.,0.]}
+        self.assertTrue(PressTask.close_to(task,target,contact=True))
+        task.current_pose=lambda:{'xyz':[.2,-.2+.026,.1],'rpy':[0.,0.,0.]}
+        self.assertTrue(PressTask.close_to(task,target,contact=True))
+        task.current_pose=lambda:{'xyz':[.2,-.2+.0301,.1],'rpy':[0.,0.,0.]}
         self.assertFalse(PressTask.close_to(task,target,contact=True))
 
 class FeedbackCorrelationTests(unittest.TestCase):

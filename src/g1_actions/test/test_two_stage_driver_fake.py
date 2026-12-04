@@ -28,7 +28,8 @@ cfg=load(ROOT/'config/elevator.yaml')
 cfg['motion'].update(require_business_driver=False,pause_inference_on_lock=False)
 # Isolated fake SDK only: exercise full completion without the production 1 s cutoff.
 if os.environ.get('ELE_TEST_CONTACT_TIMEOUT'):
-    cfg['motion']['contact_timeout_s']=float(os.environ['ELE_TEST_CONTACT_TIMEOUT'])
+    cfg['motion']['contact_travel_timeout_s']=float(os.environ['ELE_TEST_CONTACT_TIMEOUT'])
+    cfg['motion']['contact_timeout_s']=cfg['motion']['contact_travel_timeout_s']+.5
 if os.environ.get('ELE_TEST_SPEED'):
     for profile in cfg['motion'].get('stage_profiles',{}).values():
         profile.update(speed=float(os.environ['ELE_TEST_SPEED']),acceleration=float(os.environ['ELE_TEST_SPEED']))

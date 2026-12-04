@@ -89,3 +89,35 @@ def motion_scales(motion, stage):
 def validate_motion_profiles(motion):
     for stage in ('DEFAULT',) + MOTION_STAGES:
         motion_scales(motion, stage)
+    try:
+        travel = float(motion['contact_travel_timeout_s'])
+        hold = float(motion['dwell_s'])
+        hard_limit = float(motion['contact_timeout_s'])
+        endpoint_stable = float(motion.get('contact_endpoint_stable_s', .20))
+        slack = float(motion.get('contact_corridor_slack_m', .002))
+        endpoint_tangent = float(motion.get(
+            'contact_endpoint_tangent_tolerance_m', .020+slack))
+        correction = float(motion.get(
+            'approach_tangent_correction_limit_m', .015))
+    except (KeyError, TypeError, ValueError):
+        raise ValueError('Invalid contact timing or corridor configuration')
+    if not math.isfinite(travel) or not 0 < travel <= 5.:
+        raise ValueError('contact_travel_timeout_s must be within (0, 5]')
+    if not math.isfinite(hold) or not 0 < hold <= 5.:
+        raise ValueError('dwell_s must be within (0, 5]')
+    if not math.isfinite(hard_limit) or not 0 < hard_limit <= 5.:
+        raise ValueError('contact_timeout_s must be within (0, 5]')
+    if not math.isfinite(endpoint_stable) or not .10 <= endpoint_stable <= .50:
+        raise ValueError('contact_endpoint_stable_s must be within [0.10, 0.50]')
+    if not math.isfinite(endpoint_tangent) or not .020 <= endpoint_tangent <= .030:
+        raise ValueError(
+            'contact_endpoint_tangent_tolerance_m must be within [20, 30] mm')
+    if travel > hard_limit:
+        raise ValueError('contact_travel_timeout_s cannot exceed contact_timeout_s')
+    if hold > hard_limit:
+        raise ValueError('dwell_s cannot exceed contact_timeout_s')
+    if not math.isfinite(slack) or not 0 <= slack <= .005:
+        raise ValueError('contact_corridor_slack_m must be within [0, 5] mm')
+    if not math.isfinite(correction) or not 0 <= correction <= .020:
+        raise ValueError(
+            'approach_tangent_correction_limit_m must be within [0, 20] mm')
